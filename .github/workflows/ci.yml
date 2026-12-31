@@ -1,0 +1,100 @@
+# Shared CI for all repos.
+# It does nothing by itself. A repo uses it by calling it from its own .github/workflows/ci.yml.
+#
+# Order:  detect  ->  terraform and python (side by side)  ->  gate
+
+name: shared-ci
+
+on:
+  workflow_call: # runs only when another workflow calls it, not on a push or pull request here
+
+permissions:
+  contents: read # Allows checkout to read repository contents
+
+jobs:
+  # ------------------------------------------------------------------
+  # 1. Find out what is in the repo, so that only fitting checks run
+  # ------------------------------------------------------------------
+  detect:
+    runs-on: ubuntu-latest # each job gets its own fresh machine from GitHub
+    outputs: # passes the two answers on to the next jobs
+      terraform: ${{ steps.find.outputs.terraform }} # Exposes Terraform detection result to other jobs
+      python: ${{ steps.find.outputs.python }}       # Exposes Python detection result to other jobs
+    steps:
+      - uses: actions/checkout@v7 # downloads the code of the calling repo, not of this one # Checks out the calling repository
+      - id: find # the name used above in "steps.find"
+        run: |
+          terraform=false; python=false
+          # -n: true if the list of .tf files is not empty
+          if [ -n "$(git ls-files '*.tf')" ]; then terraform=true; fi
+          # -s: true if the file exists and is not empty
+          if [ -s pyproject.toml ]; then python=true; fi
+          # lines written to this file become the outputs of the step
+          echo "terraform=$terraform" >> "$GITHUB_OUTPUT"
+          echo "python=$python" >> "$GITHUB_OUTPUT"
+
+  # ------------------------------------------------------------------
+  # 2a. Terraform checks. They need no login to Google Cloud
+  # ------------------------------------------------------------------
+  terraform:
+    needs: detect # Runs after language detection
+    if: needs.detect.outputs.terraform == 'true' # Skip if no Terraform files are found
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7 # needed again, because this is a new machine # Checks out the repo
+
+      - uses: hashicorp/setup-terraform@v4 # installs Terraform
+        with:
+          terraform_version: "1.16.1" # fixed version, so that every run gives the same result
+
+      - name: Format
+        run: terraform fmt -check -recursive # Checks formatting without modifying files. Fails if a file isn't formatted
+
+      # A Terraform folder without a lock file will be skipped.
+      - name: Validate every folder with a lock file
+        run: |
+          # The lock file exists only in folders where terraform init runs:
+          # bootstrap and environments/dev, but not in the modules.
+          for lock in $(git ls-files '*.terraform.lock.hcl'); do
+            dir=$(dirname "$lock")
+            echo "== $dir"
+            # -backend=false: don't connect to the state bucket
+            # -input=false:   never wait for an answer, nobody is there to type
+            terraform -chdir="$dir" init -backend=false -input=false
+            # checks syntax, names, types and missing arguments. It doesn't look at Google Cloud
+            terraform -chdir="$dir" validate
+          done
+
+  # ------------------------------------------------------------------
+  # 2b. Python checks
+  # ------------------------------------------------------------------
+  python:
+    needs: detect # Runs after language detection
+    if: needs.detect.outputs.python == 'true' # Skip if no pyproject.toml is found
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7 # Checks out the repository
+      - uses: astral-sh/setup-uv@v10.4.2 # installs uv Python package manager
+
+      - run: uv sync --locked # installs the exact versions from uv.lock. Fails if uv.lock is outdated
+      - run: uv run ruff check . # Runs Ruff lint checks. Finds mistakes, such as unused imports or unknown names
+      - run: uv run ruff format --check . # Check Python formatting without modifying files
+
+  # ------------------------------------------------------------------------
+  # 3. One final result for the whole run
+  #    The ruleset of every repo requires only this job. Its name is always
+  #    the same, no matter which checks ran before.
+  # ------------------------------------------------------------------------
+  gate:
+    needs: [detect, terraform, python] # Wait for all checks, including skipped jobs
+    if: always() # run even if a check failed or was skipped, so that there is always a result
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail if a check failed
+        # needs.*.result = results of the three jobs: success, failure, cancelled or skipped.
+        # skipped is fine: a repo without Python skips the Python checks.
+        # Fail the workflow if any required job failed or was cancelled
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1 # any number except 0 means "failed"
+
+      - run: echo "All checks passed" # not reached if the step before failed
