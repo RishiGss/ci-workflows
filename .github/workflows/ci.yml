@@ -1,6 +1,6 @@
-# =========
-# SHARED CI
-# =========
+# ==============================
+# SHARED CI for all repositories
+# ==============================
 # CI = automatic checks on your code, before it is merged.
 # This file holds all the checks. The other repos don't copy them, they call this file.
 # So a check is written and changed in one place only.
@@ -18,21 +18,21 @@
 #
 # ORDER OF THE JOBS
 #
-#              +--> files ------+
-#              |                |
-#   detect ----+--> terraform --+
-#              |                |
-#              +--> python -----+--> gate   (one final result: green or red)
-#              |                |
-#              +--> dags -------+
-#              |                |
-#              +--> security ---+
+#                         +--> files ------+
+#                         |                |
+#                         +--> terraform --+
+#                         |                |
+#   fix ----> detect -----+--> python -----+--> gate   (one final result: green or red)
+#                         |                |
+#                         +--> dags -------+
+#                         |                |
+#                         +--> security ---+
 #
-# Jobs run at the same time unless "needs:" tells them to wait. "files" and
-# "security" need nothing from "detect", so they really start together with it.
+# Jobs run at the same time unless "needs:" tells them to wait.
 #
-# This workflow only reads and checks. It never changes your code, never deploys
-# and never logs in to Google Cloud. That is the job of CD, in later phases.
+# "fix" corrects format and simple lint mistakes, and commits that to your feature
+# branch. All other jobs only read and check. Nothing here deploys or logs in to
+# Google Cloud. That is the job of CD, in later phases.
 # ==============================================================================
 
 name: shared-ci # the name shown on the Actions page
@@ -54,6 +54,14 @@ on:
         description: Which checks to run
         type: string
         default: all
+      autofix:
+        # true    correct format and simple lint mistakes and commit them to the branch.
+        #         Used for a push to a feature branch
+        # false   only report them. Used for pull requests, so that the code that you
+        #         review is the code that is merged
+        description: Correct the code and commit it
+        type: boolean
+        default: false
       strict:
         # true    a security finding makes the run fail. Used on the way to main (prod)
         # false   it is only written to the log. Used on the way to release (dev)
@@ -73,6 +81,7 @@ on:
 # ------------------------------------------------------------------------------
 # GitHub gives every run a temporary password (GITHUB_TOKEN). Here it may only
 # read the code. Everything that isn't listed is forbidden, such as pushing.
+# Only the job "fix" gets more, see there.
 permissions:
   contents: read
 
@@ -81,17 +90,80 @@ permissions:
 # ------------------------------------------------------------------------------
 jobs:
   # ============================================================================
-  # JOB 1: detect. What is in this repo?
+  # JOB 1: fix. Correct what a tool can correct
+  # ============================================================================
+  # Corrects: indentation, spaces, quotes, order of imports, unused imports.
+  # Can't correct: a comment that is too long, an unknown name, wrong logic. Those
+  # are reported by the later jobs, and you correct them yourself.
+  #
+  # The job always runs, but its steps only do something if "autofix" is true.
+  # If the whole job were skipped, GitHub would also skip the jobs that wait for it.
+  fix:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # may push a commit. The file that calls this one must allow it too
+    outputs:
+      commit: ${{ steps.push.outputs.commit }} # the corrected commit. Empty if nothing was corrected
+    steps:
+      - uses: actions/checkout@v7
+        if: inputs.autofix
+
+      - uses: hashicorp/setup-terraform@v4
+        if: inputs.autofix
+        with:
+          terraform_version: "1.16.1"
+
+      - name: Correct Terraform
+        if: inputs.autofix
+        run: terraform fmt -recursive
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: inputs.autofix
+
+      - name: Correct Python
+        # hashFiles gives an empty text if the file doesn't exist. So: only in a repo with Python
+        if: inputs.autofix && hashFiles('pyproject.toml') != ''
+        # --fix: correct what is safe to correct.
+        # --exit-zero: don't fail because of the rest. The job "python" reports that
+        run: |
+          uv sync --locked
+          uv run ruff check --fix --exit-zero .
+          uv run ruff format .
+
+      - name: Commit and push the corrections
+        id: push
+        if: inputs.autofix
+        env:
+          BRANCH: ${{ github.ref_name }} # the name of your branch
+        # A commit that is pushed with GITHUB_TOKEN doesn't start a new "push" run.
+        # Otherwise this could go round in circles forever
+        run: |
+          if git diff --quiet; then          # no file was changed
+            echo "Nothing to correct"
+            exit 0                           # done, the step is green
+          fi
+          git diff --stat                    # show in the log which files were corrected
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --quiet -am "style: automatic format and lint corrections"
+          git push origin "HEAD:refs/heads/$BRANCH"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "::notice::CI corrected your code. Run 'git pull' before you go on working"
+
+  # ============================================================================
+  # JOB 2: detect. What is in this repo?
   # ============================================================================
   # The infra repo has Terraform but no Python. The platform repo is the opposite.
   # This job finds out, so that the later jobs can skip what doesn't fit.
   detect:
+    needs: fix # wait until "fix" is done
     runs-on: ubuntu-latest # the type of machine: the newest Ubuntu Linux
 
     # A job can't see the results of another job, because they are on different
     # machines. "outputs" hands these values over. Each is "true" or "false".
     # Read as: output "terraform" = the value "terraform" from the step "find"
     outputs:
+      commit: ${{ needs.fix.outputs.commit }} # handed on from "fix", for the jobs below
       terraform: ${{ steps.find.outputs.terraform }}
       python: ${{ steps.find.outputs.python }}
       tests: ${{ steps.find.outputs.tests }}
@@ -103,6 +175,8 @@ jobs:
       # code. It is the code of the repo that called this file, not of ci-workflows.
       # "@v7" is the version of the action
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.fix.outputs.commit }} # the corrected commit. If empty: the commit that started this run
 
       - name: Look for files
         id: find # a name for this step, so that "outputs" above can refer to it
@@ -126,16 +200,19 @@ jobs:
           found spark     "$(grep -s 'name = "pyspark"' uv.lock)"
 
   # ============================================================================
-  # JOB 2: files. Can every JSON and YAML file be read?
+  # JOB 3: files. Can every JSON and YAML file be read?
   # ============================================================================
   # Finds a missing bracket or wrong indentation, for example in a BigQuery schema.
   files:
+    needs: detect # wait until "detect" is done. Needed to read its outputs
     # "if" decides whether the job runs. Read as: is the input "check" one of the
     # words in this list? If not, the job is skipped. All later jobs do the same
     if: contains(fromJSON('["all", "quick", "files"]'), inputs.check)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.detect.outputs.commit }}
 
       # Installs uv, the tool that installs Python and its packages.
       # The long number is one exact commit of this action. A version such as v10
@@ -160,7 +237,7 @@ jobs:
           '
 
   # ============================================================================
-  # JOB 3: terraform. Is the Terraform code tidy and correct?
+  # JOB 4: terraform. Is the Terraform code tidy and correct?
   # ============================================================================
   # No login to Google Cloud needed. "terraform plan" needs one, it comes in phase 3.
   terraform:
@@ -170,6 +247,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7 # again, because this is another empty machine
+        with:
+          ref: ${{ needs.detect.outputs.commit }}
 
       - uses: hashicorp/setup-terraform@v4 # installs Terraform
         with:
@@ -199,7 +278,7 @@ jobs:
           done
 
   # ============================================================================
-  # JOB 4: python. Is the Python code clean, and do the Spark jobs work?
+  # JOB 5: python. Is the Python code clean, and do the Spark jobs work?
   # ============================================================================
   python:
     needs: detect
@@ -207,6 +286,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.detect.outputs.commit }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Create the virtual environment
@@ -239,7 +320,7 @@ jobs:
         run: uv run pytest tests/unit
 
   # ============================================================================
-  # JOB 5: dags. Can Airflow load every DAG?
+  # JOB 6: dags. Can Airflow load every DAG?
   # ============================================================================
   # Finds wrong imports and circles between tasks (A waits for B, B waits for A).
   # It only loads the DAGs, it doesn't run them.
@@ -249,6 +330,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.detect.outputs.commit }}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Load all DAGs
@@ -257,13 +340,16 @@ jobs:
         run: bash tests/dags/run.sh
 
   # ============================================================================
-  # JOB 6: security. Is a password or a dangerous package in the repo?
+  # JOB 7: security. Is a password or a dangerous package in the repo?
   # ============================================================================
   security:
+    needs: detect
     if: contains(fromJSON('["all", "security"]'), inputs.check)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.detect.outputs.commit }}
 
       # Trivy is a free scanner. In March 2026 attackers moved the versions of this
       # action to harmful code. So here the exact commit matters most
@@ -280,14 +366,14 @@ jobs:
           exit-code: ${{ inputs.strict && '1' || '0' }}
 
   # ============================================================================
-  # JOB 7: gate. One final result
+  # JOB 8: gate. One final result
   # ============================================================================
   # GitHub blocks a merge until a check that you name is green. The jobs above
   # differ per repo and can be skipped, so none of them is a good choice.
   # This one always runs and always has the same name. So each repo requires only
   # this one. It is shown as "ci / gate".
   gate:
-    needs: [detect, files, terraform, python, dags, security] # wait for all of them
+    needs: [fix, detect, files, terraform, python, dags, security] # wait for all of them
     # Normally a job is skipped if one that it needs has failed.
     # always() = run anyway, otherwise there would be no result
     if: always()
