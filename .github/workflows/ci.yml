@@ -1,100 +1,303 @@
-# Shared CI for all repos.
-# It does nothing by itself. A repo uses it by calling it from its own .github/workflows/ci.yml.
+# =========
+# SHARED CI
+# =========
+# CI = automatic checks on your code, before it is merged.
+# This file holds all the checks. The other repos don't copy them, they call this file.
+# So a check is written and changed in one place only.
 #
-# Order:  detect  ->  terraform and python (side by side)  ->  gate
+# WORDS YOU NEED
+#   workflow   one file like this one. GitHub only looks for it in .github/workflows/
+#   trigger    what starts a workflow: a push, a pull request, a click on a button
+#   job        a group of steps. Each job gets its own new, empty Linux machine
+#   runner     that machine. GitHub provides it and deletes it after the job
+#   step       one action inside a job. Steps run from top to bottom.
+#              If one fails, the rest of the job is skipped
+#   uses:      run a ready-made action that somebody published
+#   run:       run your own shell commands, as you would in a terminal
+#   ${{ }}     GitHub replaces this with a value before the step runs
+#
+# ORDER OF THE JOBS
+#
+#              +--> files ------+
+#              |                |
+#   detect ----+--> terraform --+
+#              |                |
+#              +--> python -----+--> gate   (one final result: green or red)
+#              |                |
+#              +--> dags -------+
+#              |                |
+#              +--> security ---+
+#
+# Jobs run at the same time unless "needs:" tells them to wait. "files" and
+# "security" need nothing from "detect", so they really start together with it.
+#
+# This workflow only reads and checks. It never changes your code, never deploys
+# and never logs in to Google Cloud. That is the job of CD, in later phases.
+# ==============================================================================
 
-name: shared-ci
+name: shared-ci # the name shown on the Actions page
 
+# ------------------------------------------------------------------------------
+# TRIGGER: when does this run?
+# ------------------------------------------------------------------------------
 on:
-  workflow_call: # runs only when another workflow calls it, not on a push or pull request here
+  # Only when another workflow calls it. A push to this repo doesn't start it.
+  workflow_call:
+    # Inputs are like the parameters of a function: the caller can pass values,
+    # and "default" is used if it doesn't. Read them with ${{ inputs.NAME }}
+    inputs:
+      check:
+        # all     every check. Used for a pull request
+        # quick   without unit tests and security scan. Used for a feature branch push
+        # files, terraform, python, dags, security
+        #         only that one. Used when you start it by hand
+        description: Which checks to run
+        type: string
+        default: all
+      strict:
+        # true    a security finding makes the run fail. Used on the way to main (prod)
+        # false   it is only written to the log. Used on the way to release (dev)
+        description: Fail on security findings
+        type: boolean
+        default: true
+      java-version:
+        # Spark is a Java program. This must be the Java of the Spark runtime in
+        # Google Cloud. Otherwise a test can pass here and the job fail there.
+        # Spark runtime 4.0 has Java 25
+        description: Java version for the Spark tests
+        type: string
+        default: "25" # in quotes, because it is text and not a number
 
+# ------------------------------------------------------------------------------
+# PERMISSIONS: what may this workflow do in your repo?
+# ------------------------------------------------------------------------------
+# GitHub gives every run a temporary password (GITHUB_TOKEN). Here it may only
+# read the code. Everything that isn't listed is forbidden, such as pushing.
 permissions:
-  contents: read # Allows checkout to read repository contents
+  contents: read
 
+# ------------------------------------------------------------------------------
+# JOBS: the work
+# ------------------------------------------------------------------------------
 jobs:
-  # ------------------------------------------------------------------
-  # 1. Find out what is in the repo, so that only fitting checks run
-  # ------------------------------------------------------------------
+  # ============================================================================
+  # JOB 1: detect. What is in this repo?
+  # ============================================================================
+  # The infra repo has Terraform but no Python. The platform repo is the opposite.
+  # This job finds out, so that the later jobs can skip what doesn't fit.
   detect:
-    runs-on: ubuntu-latest # each job gets its own fresh machine from GitHub
-    outputs: # passes the two answers on to the next jobs
-      terraform: ${{ steps.find.outputs.terraform }} # Exposes Terraform detection result to other jobs
-      python: ${{ steps.find.outputs.python }}       # Exposes Python detection result to other jobs
-    steps:
-      - uses: actions/checkout@v7 # downloads the code of the calling repo, not of this one # Checks out the calling repository
-      - id: find # the name used above in "steps.find"
-        run: |
-          terraform=false; python=false
-          # -n: true if the list of .tf files is not empty
-          if [ -n "$(git ls-files '*.tf')" ]; then terraform=true; fi
-          # -s: true if the file exists and is not empty
-          if [ -s pyproject.toml ]; then python=true; fi
-          # lines written to this file become the outputs of the step
-          echo "terraform=$terraform" >> "$GITHUB_OUTPUT"
-          echo "python=$python" >> "$GITHUB_OUTPUT"
+    runs-on: ubuntu-latest # the type of machine: the newest Ubuntu Linux
 
-  # ------------------------------------------------------------------
-  # 2a. Terraform checks. They need no login to Google Cloud
-  # ------------------------------------------------------------------
-  terraform:
-    needs: detect # Runs after language detection
-    if: needs.detect.outputs.terraform == 'true' # Skip if no Terraform files are found
+    # A job can't see the results of another job, because they are on different
+    # machines. "outputs" hands these values over. Each is "true" or "false".
+    # Read as: output "terraform" = the value "terraform" from the step "find"
+    outputs:
+      terraform: ${{ steps.find.outputs.terraform }}
+      python: ${{ steps.find.outputs.python }}
+      tests: ${{ steps.find.outputs.tests }}
+      spark: ${{ steps.find.outputs.spark }}
+      dags: ${{ steps.find.outputs.dags }}
+
+    steps:
+      # The new machine is empty, so almost every job starts by downloading the
+      # code. It is the code of the repo that called this file, not of ci-workflows.
+      # "@v7" is the version of the action
+      - uses: actions/checkout@v7
+
+      - name: Look for files
+        id: find # a name for this step, so that "outputs" above can refer to it
+        # "|" means: several lines of shell commands follow
+        run: |
+          # A small function with two values: $1 = a name, $2 = the files that were found.
+          # It writes name=true if there are any, else name=false.
+          # GITHUB_OUTPUT is a file. GitHub turns every line in it into an output.
+          # "tee -a" adds the line to that file and also shows it in the log
+          found() {
+            if [ -n "$2" ]; then answer=true; else answer=false; fi
+            echo "$1=$answer" | tee -a "$GITHUB_OUTPUT"
+          }
+
+          # "git ls-files" lists the files that are committed in the repo
+          found terraform "$(git ls-files '*.tf')"
+          found python    "$(git ls-files pyproject.toml)"
+          found tests     "$(git ls-files 'tests/unit/*.py')"
+          found dags      "$(git ls-files 'tests/dags/*.py')"
+          # Is pyspark one of the installed packages?
+          found spark     "$(grep -s 'name = "pyspark"' uv.lock)"
+
+  # ============================================================================
+  # JOB 2: files. Can every JSON and YAML file be read?
+  # ============================================================================
+  # Finds a missing bracket or wrong indentation, for example in a BigQuery schema.
+  files:
+    # "if" decides whether the job runs. Read as: is the input "check" one of the
+    # words in this list? If not, the job is skipped. All later jobs do the same
+    if: contains(fromJSON('["all", "quick", "files"]'), inputs.check)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7 # needed again, because this is a new machine # Checks out the repo
+      - uses: actions/checkout@v7
+
+      # Installs uv, the tool that installs Python and its packages.
+      # The long number is one exact commit of this action. A version such as v10
+      # can be moved to other code later, a commit can't. That is safer for
+      # actions that don't come from GitHub itself
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: # the settings of the action
+          enable-cache: false # don't keep the downloaded packages, it is only a small one
+
+      - name: Read every JSON and YAML file
+        # Line 1: gives the JSON files one by one to Python's own JSON reader.
+        # Line 2: gives all YAML files to the few lines of Python below it.
+        # A file that can't be read makes the command fail, and so the step too.
+        # -z and -0: file names with spaces work.   -r: do nothing if there are no files
+        run: |
+          git ls-files -z '*.json' | xargs -0 -r -n1 python3 -m json.tool >/dev/null
+          git ls-files -z '*.yaml' '*.yml' | xargs -0 -r uv run --no-project --with pyyaml==6.0.3 python -c '
+          import sys, yaml
+          for path in sys.argv[1:]:
+              with open(path) as file:
+                  list(yaml.compose_all(file))
+          '
+
+  # ============================================================================
+  # JOB 3: terraform. Is the Terraform code tidy and correct?
+  # ============================================================================
+  # No login to Google Cloud needed. "terraform plan" needs one, it comes in phase 3.
+  terraform:
+    needs: detect # wait until "detect" is done. Needed to read its outputs
+    # Run only if the repo has Terraform files AND this check was asked for
+    if: needs.detect.outputs.terraform == 'true' && contains(fromJSON('["all", "quick", "terraform"]'), inputs.check)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7 # again, because this is another empty machine
 
       - uses: hashicorp/setup-terraform@v4 # installs Terraform
         with:
-          terraform_version: "1.16.1" # fixed version, so that every run gives the same result
+          terraform_version: "1.16.1" # always the same version, so that results don't change by themselves
 
-      - name: Format
-        run: terraform fmt -check -recursive # Checks formatting without modifying files. Fails if a file isn't formatted
+      - name: Check the format
+        # -check: only report, don't change files.   -recursive: also all subfolders.
+        # If this fails: run "terraform fmt -recursive" on your laptop and push again
+        run: terraform fmt -check -recursive
 
-      # A Terraform folder without a lock file will be skipped.
-      - name: Validate every folder with a lock file
+      - name: Validate every Terraform folder
+        # Only folders where "terraform init" is run have a lock file: bootstrap and
+        # environments/dev. Modules have none. They are checked through the folders
+        # that use them. A new environments/prd is found automatically.
+        #
+        # init      downloads the Google provider.
+        #           -backend=false  don't connect to the state bucket (no login here)
+        #           -input=false    never wait for somebody to type an answer
+        # validate  checks names, types and missing values. It doesn't look at Google
+        #           Cloud, so it can't know whether a bucket name is already taken
         run: |
-          # The lock file exists only in folders where terraform init runs:
-          # bootstrap and environments/dev, but not in the modules.
           for lock in $(git ls-files '*.terraform.lock.hcl'); do
-            dir=$(dirname "$lock")
+            dir=$(dirname "$lock")   # the folder that the lock file is in
             echo "== $dir"
-            # -backend=false: don't connect to the state bucket
-            # -input=false:   never wait for an answer, nobody is there to type
             terraform -chdir="$dir" init -backend=false -input=false
-            # checks syntax, names, types and missing arguments. It doesn't look at Google Cloud
             terraform -chdir="$dir" validate
           done
 
-  # ------------------------------------------------------------------
-  # 2b. Python checks
-  # ------------------------------------------------------------------
+  # ============================================================================
+  # JOB 4: python. Is the Python code clean, and do the Spark jobs work?
+  # ============================================================================
   python:
-    needs: detect # Runs after language detection
-    if: needs.detect.outputs.python == 'true' # Skip if no pyproject.toml is found
+    needs: detect
+    if: needs.detect.outputs.python == 'true' && contains(fromJSON('["all", "quick", "python"]'), inputs.check)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7 # Checks out the repository
-      - uses: astral-sh/setup-uv@v10.4.2 # installs uv Python package manager
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
-      - run: uv sync --locked # installs the exact versions from uv.lock. Fails if uv.lock is outdated
-      - run: uv run ruff check . # Runs Ruff lint checks. Finds mistakes, such as unused imports or unknown names
-      - run: uv run ruff format --check . # Check Python formatting without modifying files
+      - name: Create the virtual environment
+        # Creates .venv with exactly the versions from uv.lock, including the right
+        # Python. --locked: fail if uv.lock doesn't fit pyproject.toml any more.
+        # If this fails: run "uv lock" on your laptop and commit uv.lock
+        run: uv sync --locked
 
-  # ------------------------------------------------------------------------
-  # 3. One final result for the whole run
-  #    The ruleset of every repo requires only this job. Its name is always
-  #    the same, no matter which checks ran before.
-  # ------------------------------------------------------------------------
+      - name: Lint # finds mistakes: unused imports, unknown names, common bugs
+        run: uv run ruff check . # "uv run" = run it inside .venv
+
+      - name: Check the format
+        # If this fails: run "uv run ruff format ." on your laptop.
+        # With pre-commit that happens by itself before every commit
+        run: uv run ruff format --check .
+
+      # The next two steps have their own "if": a quick run skips them, because
+      # starting Spark is slow
+      - name: Install Java
+        if: needs.detect.outputs.spark == 'true' && inputs.check != 'quick'
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin # a free and widely used build of Java
+          java-version: ${{ inputs.java-version }} # the input from the top of this file
+
+      - name: Unit tests
+        # Starts a small Spark on this machine, no cluster. Tests single functions,
+        # and runs the whole job twice on a small file: the result must stay the same
+        if: needs.detect.outputs.tests == 'true' && inputs.check != 'quick'
+        run: uv run pytest tests/unit
+
+  # ============================================================================
+  # JOB 5: dags. Can Airflow load every DAG?
+  # ============================================================================
+  # Finds wrong imports and circles between tasks (A waits for B, B waits for A).
+  # It only loads the DAGs, it doesn't run them.
+  dags:
+    needs: detect
+    if: needs.detect.outputs.dags == 'true' && contains(fromJSON('["all", "quick", "dags"]'), inputs.check)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Load all DAGs
+        # The script is in the platform repo. It installs the Airflow version from
+        # your docker-compose.yaml. You can run the same command on your laptop
+        run: bash tests/dags/run.sh
+
+  # ============================================================================
+  # JOB 6: security. Is a password or a dangerous package in the repo?
+  # ============================================================================
+  security:
+    if: contains(fromJSON('["all", "security"]'), inputs.check)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # Trivy is a free scanner. In March 2026 attackers moved the versions of this
+      # action to harmful code. So here the exact commit matters most
+      - name: Scan with Trivy
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          version: v0.69.3 # the version of the scanner itself
+          scan-type: fs # fs = file system: scan the files of the repo. Images come in phase 5
+          scanners: vuln,secret # vuln = packages with known security holes, secret = passwords and keys
+          severity: HIGH,CRITICAL # ignore the less serious findings
+          ignore-unfixed: true # ignore holes that have no fixed version yet
+          # What happens after a finding? 1 = fail, 0 = only show it.
+          # Read as: if strict then '1' else '0'
+          exit-code: ${{ inputs.strict && '1' || '0' }}
+
+  # ============================================================================
+  # JOB 7: gate. One final result
+  # ============================================================================
+  # GitHub blocks a merge until a check that you name is green. The jobs above
+  # differ per repo and can be skipped, so none of them is a good choice.
+  # This one always runs and always has the same name. So each repo requires only
+  # this one. It is shown as "ci / gate".
   gate:
-    needs: [detect, terraform, python] # Wait for all checks, including skipped jobs
-    if: always() # run even if a check failed or was skipped, so that there is always a result
+    needs: [detect, files, terraform, python, dags, security] # wait for all of them
+    # Normally a job is skipped if one that it needs has failed.
+    # always() = run anyway, otherwise there would be no result
+    if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Fail if a check failed
-        # needs.*.result = results of the three jobs: success, failure, cancelled or skipped.
-        # skipped is fine: a repo without Python skips the Python checks.
-        # Fail the workflow if any required job failed or was cancelled
+        # needs.*.result = the results of all jobs above. Each one is success,
+        # failure, cancelled or skipped. Skipped is fine: it didn't fit this repo
         if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
-        run: exit 1 # any number except 0 means "failed"
+        run: exit 1 # a command that ends with any number except 0 has failed
 
-      - run: echo "All checks passed" # not reached if the step before failed
+      - name: All checks passed # not reached if the step above failed
+        run: echo "All checks passed"
